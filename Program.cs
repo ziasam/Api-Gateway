@@ -1,13 +1,12 @@
+using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using Ocelot.DependencyInjection;
 using Ocelot.Middleware;
 using System.IdentityModel.Tokens.Jwt;
-using System.Security.Cryptography;
-using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -17,9 +16,33 @@ builder.Configuration
 
 builder.Services.AddOcelot(builder.Configuration);
 
-// Server-side store for Synchronizer CSRF Tokens
-// (Swap AddDistributedMemoryCache with AddStackExchangeRedisCache in multi-instance production)
-builder.Services.AddDistributedMemoryCache();
+// If running multiple gateway replicas in production, persist keys to Redis or a shared volume:
+// builder.Services.AddDataProtection()
+//     .SetApplicationName("ApiGateway")
+//     .PersistKeysToStackExchangeRedis(ConnectionMultiplexer.Connect("localhost:6379"), "DataProtection-Keys");
+builder.Services.AddDataProtection()
+    .SetApplicationName("ApiGateway");
+
+var isDevelopment = builder.Environment.IsDevelopment();
+
+builder.Services.AddAntiforgery(options =>
+{
+    options.HeaderName = "X-CSRF-TOKEN";
+
+    // Browsers strictly reject __Host- cookies over plain HTTP (http://localhost).
+    // Enforce __Host- in production/HTTPS; fall back to standard name only on local HTTP.
+    options.Cookie.Name = isDevelopment ? "X-CSRF-TOKEN" : "__Host-CSRF-TOKEN";
+
+    // Mandatory browser requirements for __Host- prefix:
+    options.Cookie.Path = "/";
+    options.Cookie.Domain = null; // Must NOT set a Domain attribute
+    options.Cookie.SecurePolicy = isDevelopment
+        ? CookieSecurePolicy.SameAsRequest
+        : CookieSecurePolicy.Always;
+
+    options.Cookie.HttpOnly = true;
+    options.Cookie.SameSite = SameSiteMode.Strict; // Use SameSiteMode.Lax only if frontend & gateway are on different root domains
+});
 
 const string AuthenticationProviderKey = "Bearer";
 
@@ -106,16 +129,17 @@ builder.Services
         };
     });
 
-if (builder.Environment.IsDevelopment())
+if (isDevelopment)
 {
     builder.Logging.AddConsole();
 }
 
 var app = builder.Build();
 
-const string CsrfSessionCookieName = "X-CSRF-SESSION";
-const string CsrfHeaderName = "X-CSRF-TOKEN";
-var tokenTtl = TimeSpan.FromHours(2);
+if (!isDevelopment)
+{
+    app.UseHttpsRedirection();
+}
 
 app.UseAuthentication();
 
@@ -124,35 +148,14 @@ app.Use(async (context, next) =>
     if (HttpMethods.IsGet(context.Request.Method) &&
         context.Request.Path.Equals("/api/csrf-token", StringComparison.OrdinalIgnoreCase))
     {
-        var cache = context.RequestServices.GetRequiredService<IDistributedCache>();
-
-        if (!context.Request.Cookies.TryGetValue(CsrfSessionCookieName, out var sessionId) ||
-            string.IsNullOrWhiteSpace(sessionId))
-        {
-            sessionId = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-            context.Response.Cookies.Append(CsrfSessionCookieName, sessionId, new CookieOptions
-            {
-                HttpOnly = true,
-                SameSite = SameSiteMode.Lax,
-                Secure = context.Request.IsHttps,
-                Path = "/",
-                MaxAge = tokenTtl
-            });
-        }
-
-        var csrfToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        var cacheKey = $"csrf:{sessionId}";
-
-        await cache.SetStringAsync(
-            cacheKey,
-            csrfToken,
-            new DistributedCacheEntryOptions { SlidingExpiration = tokenTtl });
+        var antiforgery = context.RequestServices.GetRequiredService<IAntiforgery>();
+        var tokens = antiforgery.GetAndStoreTokens(context);
 
         context.Response.StatusCode = StatusCodes.Status200OK;
         await context.Response.WriteAsJsonAsync(new
         {
-            token = csrfToken,
-            headerName = CsrfHeaderName
+            token = tokens.RequestToken,
+            headerName = "X-CSRF-TOKEN"
         });
         return;
     }
@@ -170,41 +173,22 @@ app.Use(async (context, next) =>
 
     if (isStateChanging)
     {
-        var cache = context.RequestServices.GetRequiredService<IDistributedCache>();
-
-        var hasCookie = context.Request.Cookies.TryGetValue(CsrfSessionCookieName, out var sessionId);
-        var hasHeader = context.Request.Headers.TryGetValue(CsrfHeaderName, out var headerValues);
-        var providedToken = headerValues.ToString();
-
-        if (!hasCookie || string.IsNullOrWhiteSpace(sessionId) || !hasHeader || string.IsNullOrWhiteSpace(providedToken))
+        var antiforgery = context.RequestServices.GetRequiredService<IAntiforgery>();
+        try
+        {
+            await antiforgery.ValidateRequestAsync(context);
+        }
+        catch (AntiforgeryValidationException)
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             await context.Response.WriteAsJsonAsync(new
             {
-                error = "Missing CSRF session cookie or X-CSRF-TOKEN header."
+                error = "Invalid or missing CSRF token."
             });
             return;
         }
 
-        var expectedToken = await cache.GetStringAsync($"csrf:{sessionId}");
-
-        // Constant-time comparison to prevent timing attacks
-        var isValid = expectedToken is not null &&
-                      CryptographicOperations.FixedTimeEquals(
-                          Encoding.UTF8.GetBytes(expectedToken),
-                          Encoding.UTF8.GetBytes(providedToken));
-
-        if (!isValid)
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new
-            {
-                error = "Invalid or expired synchronized CSRF token."
-            });
-            return;
-        }
-
-        context.Request.Headers.Remove(CsrfHeaderName);
+        context.Request.Headers.Remove("X-CSRF-TOKEN");
     }
 
     await next();
