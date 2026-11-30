@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
@@ -104,7 +105,66 @@ if (builder.Environment.IsDevelopment())
     builder.Logging.AddConsole();
 }
 
+builder.Services.AddAntiforgery(options =>
+{
+    options.HeaderName = "X-CSRF-TOKEN";
+    options.Cookie.Name = "X-CSRF-TOKEN";
+    options.Cookie.HttpOnly = true;
+    options.Cookie.SameSite = SameSiteMode.Lax;
+    options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+});
+
 var app = builder.Build();
+
+app.Use(async (context, next) =>
+{
+    if (HttpMethods.IsGet(context.Request.Method) &&
+        context.Request.Path.Equals("/api/csrf-token", StringComparison.OrdinalIgnoreCase))
+    {
+        var antiforgery = context.RequestServices.GetRequiredService<IAntiforgery>();
+        var tokens = antiforgery.GetAndStoreTokens(context);
+
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        await context.Response.WriteAsJsonAsync(new
+        {
+            token = tokens.RequestToken,
+            headerName = "X-CSRF-TOKEN"
+        });
+        return;
+    }
+
+    await next();
+});
+
+app.Use(async (context, next) =>
+{
+    var method = context.Request.Method;
+    var isStateChanging = HttpMethods.IsPost(method) ||
+                          HttpMethods.IsPut(method) ||
+                          HttpMethods.IsDelete(method) ||
+                          HttpMethods.IsPatch(method);
+
+    if (isStateChanging)
+    {
+        var antiforgery = context.RequestServices.GetRequiredService<IAntiforgery>();
+        try
+        {
+            await antiforgery.ValidateRequestAsync(context);
+        }
+        catch (AntiforgeryValidationException ex)
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = "Invalid or missing CSRF token."
+            });
+            return;
+        }
+    }
+
+    await next();
+});
+
 app.UseAuthentication();
 await app.UseOcelot();
 await app.RunAsync();
